@@ -33,6 +33,12 @@ def init_db():
             acertou INTEGER NOT NULL
         )
     ''')
+    # Migração: identificador da tentativa, para atualizar o mesmo registro
+    colunas = [c[1] for c in conn.execute('PRAGMA table_info(acessos)')]
+    if 'sessao_uuid' not in colunas:
+        conn.execute('ALTER TABLE acessos ADD COLUMN sessao_uuid TEXT')
+    conn.execute('''CREATE UNIQUE INDEX IF NOT EXISTS idx_acessos_sessao_uuid
+                    ON acessos(sessao_uuid) WHERE sessao_uuid IS NOT NULL''')
     conn.commit()
     conn.close()
 
@@ -103,23 +109,44 @@ def log_acesso():
     if not data:
         return jsonify({'error': 'Dados inválidos'}), 400
 
+    sessao_uuid = data.get('sessao_id') or None
+    campos = (
+        data.get('prova', ''),
+        1 if data.get('concluido') else 0,
+        data.get('acertos'),
+        data.get('total'),
+        data.get('nota'),
+        data.get('questao_abandono'),
+    )
+
     conn = sqlite3.connect(DB_PATH)
     try:
-        cursor = conn.execute(
-            '''INSERT INTO acessos
-               (timestamp, prova, concluido, acertos, total, nota, questao_abandono)
-               VALUES (?, ?, ?, ?, ?, ?, ?)''',
-            (
-                datetime.now(timezone.utc).isoformat(),
-                data.get('prova', ''),
-                1 if data.get('concluido') else 0,
-                data.get('acertos'),
-                data.get('total'),
-                data.get('nota'),
-                data.get('questao_abandono'),
+        existente = None
+        if sessao_uuid:
+            existente = conn.execute(
+                'SELECT id FROM acessos WHERE sessao_uuid = ?', (sessao_uuid,)
+            ).fetchone()
+
+        if existente:
+            # Mesma tentativa enviada de novo (ex.: voltou à aba): atualiza
+            sessao_id = existente[0]
+            conn.execute(
+                '''UPDATE acessos
+                   SET prova = ?, concluido = ?, acertos = ?, total = ?,
+                       nota = ?, questao_abandono = ?
+                   WHERE id = ?''',
+                campos + (sessao_id,)
             )
-        )
-        sessao_id = cursor.lastrowid
+            conn.execute('DELETE FROM respostas WHERE sessao_id = ?', (sessao_id,))
+        else:
+            cursor = conn.execute(
+                '''INSERT INTO acessos
+                   (timestamp, prova, concluido, acertos, total, nota,
+                    questao_abandono, sessao_uuid)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
+                (datetime.now(timezone.utc).isoformat(),) + campos + (sessao_uuid,)
+            )
+            sessao_id = cursor.lastrowid
 
         respostas = data.get('respostas', [])
         if respostas:

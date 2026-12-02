@@ -6,7 +6,11 @@ document.addEventListener('DOMContentLoaded', () => {
   let timerInterval;
   let timeRemaining = 30 * 60;
   let respostasUsuario = [];
-  let logEnviado = false;
+  // Identifica a tentativa: os envios seguintes atualizam o mesmo registro
+  const sessaoId = (window.crypto && crypto.randomUUID)
+    ? crypto.randomUUID()
+    : Date.now().toString(36) + Math.random().toString(36).slice(2);
+  let tentativaEncerrada = false;
 
   const appEl = document.getElementById('app');
   const questionEl = document.getElementById('question');
@@ -88,11 +92,13 @@ document.addEventListener('DOMContentLoaded', () => {
     }));
   }
 
-  function logAcesso(payload) {
-    if (logEnviado) return;
-    logEnviado = true;
+  // Pode ser chamado várias vezes (ex.: a cada troca de aba); só para de
+  // enviar quando a tentativa termina ou a pessoa sai pelo botão
+  function logAcesso(payload, encerrar = false) {
+    if (tentativaEncerrada) return;
+    if (encerrar) tentativaEncerrada = true;
     navigator.sendBeacon(`${APP_ROOT}/api/log-acesso`, new Blob(
-      [JSON.stringify({ prova: window.PROVA_NOME || '', ...payload })],
+      [JSON.stringify({ sessao_id: sessaoId, prova: window.PROVA_NOME || '', ...payload })],
       { type: 'application/json' }
     ));
   }
@@ -106,7 +112,7 @@ document.addEventListener('DOMContentLoaded', () => {
       total: questions.length,
       nota,
       respostas: buildRespostas(questions.length)
-    });
+    }, true);
     document.title = '✅ Simulado Finalizado';
     appEl.innerHTML = `
       <style>
@@ -227,8 +233,8 @@ document.addEventListener('DOMContentLoaded', () => {
         concluido: false,
         questao_abandono: current + 1,
         respostas: buildRespostas(current)
-      });
-      window.location.href = "/";
+      }, true);
+      window.location.href = `${APP_ROOT}/`;
     };
 
     document.getElementById('cancelExit').onclick = () => closeExitModal();
