@@ -2,48 +2,17 @@ from flask import Flask, render_template, jsonify, request
 from werkzeug.middleware.proxy_fix import ProxyFix
 import json
 import random
-import sqlite3
+import os
+import threading
 from datetime import datetime, timezone
 
 app = Flask(__name__)
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_prefix=1)
 QUESTIONS = []
-DB_PATH = 'logs.db'
-
-
-def init_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute('''
-        CREATE TABLE IF NOT EXISTS acessos (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            timestamp TEXT NOT NULL,
-            prova TEXT NOT NULL,
-            concluido INTEGER NOT NULL DEFAULT 0,
-            acertos INTEGER,
-            total INTEGER,
-            nota REAL,
-            questao_abandono INTEGER
-        )
-    ''')
-    conn.execute('''
-        CREATE TABLE IF NOT EXISTS respostas (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            sessao_id INTEGER NOT NULL REFERENCES acessos(id),
-            numero_questao INTEGER NOT NULL,
-            acertou INTEGER NOT NULL
-        )
-    ''')
-    # Migração: identificador da tentativa, para atualizar o mesmo registro
-    colunas = [c[1] for c in conn.execute('PRAGMA table_info(acessos)')]
-    if 'sessao_uuid' not in colunas:
-        conn.execute('ALTER TABLE acessos ADD COLUMN sessao_uuid TEXT')
-    conn.execute('''CREATE UNIQUE INDEX IF NOT EXISTS idx_acessos_sessao_uuid
-                    ON acessos(sessao_uuid) WHERE sessao_uuid IS NOT NULL''')
-    conn.commit()
-    conn.close()
-
-
-init_db()
+LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'logs')
+LOG_PATH = os.path.join(LOG_DIR, 'acessos.txt')
+os.makedirs(LOG_DIR, exist_ok=True)
+_log_lock = threading.Lock()
 
 
 def carregar_prova(caminho):
@@ -109,58 +78,26 @@ def log_acesso():
     if not data:
         return jsonify({'error': 'Dados inválidos'}), 400
 
-    sessao_uuid = data.get('sessao_id') or None
-    campos = (
-        data.get('prova', ''),
-        1 if data.get('concluido') else 0,
-        data.get('acertos'),
-        data.get('total'),
-        data.get('nota'),
-        data.get('questao_abandono'),
-    )
+    # Uma linha JSON por envio. A mesma tentativa (sessao_id) pode aparecer
+    # mais de uma vez, por exemplo ao trocar de aba: vale a última linha.
+    registro = {
+        'timestamp': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+        'sessao_id': data.get('sessao_id'),
+        'prova': data.get('prova', ''),
+        'concluido': bool(data.get('concluido')),
+        'acertos': data.get('acertos'),
+        'total': data.get('total'),
+        'nota': data.get('nota'),
+        'questao_abandono': data.get('questao_abandono'),
+        'respostas': [
+            {'numero_questao': r.get('numero_questao'), 'acertou': bool(r.get('acertou'))}
+            for r in data.get('respostas', []) if isinstance(r, dict)
+        ],
+    }
+    linha = json.dumps(registro, ensure_ascii=False) + '\n'
 
-    conn = sqlite3.connect(DB_PATH)
-    try:
-        existente = None
-        if sessao_uuid:
-            existente = conn.execute(
-                'SELECT id FROM acessos WHERE sessao_uuid = ?', (sessao_uuid,)
-            ).fetchone()
-
-        if existente:
-            # Mesma tentativa enviada de novo (ex.: voltou à aba): atualiza
-            sessao_id = existente[0]
-            conn.execute(
-                '''UPDATE acessos
-                   SET prova = ?, concluido = ?, acertos = ?, total = ?,
-                       nota = ?, questao_abandono = ?
-                   WHERE id = ?''',
-                campos + (sessao_id,)
-            )
-            conn.execute('DELETE FROM respostas WHERE sessao_id = ?', (sessao_id,))
-        else:
-            cursor = conn.execute(
-                '''INSERT INTO acessos
-                   (timestamp, prova, concluido, acertos, total, nota,
-                    questao_abandono, sessao_uuid)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
-                (datetime.now(timezone.utc).isoformat(),) + campos + (sessao_uuid,)
-            )
-            sessao_id = cursor.lastrowid
-
-        respostas = data.get('respostas', [])
-        if respostas:
-            conn.executemany(
-                'INSERT INTO respostas (sessao_id, numero_questao, acertou) VALUES (?, ?, ?)',
-                [(sessao_id, r['numero_questao'], 1 if r['acertou'] else 0) for r in respostas]
-            )
-
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    with _log_lock, open(LOG_PATH, 'a', encoding='utf-8') as f:
+        f.write(linha)
 
     return jsonify({'ok': True})
 
